@@ -1,0 +1,153 @@
+diff --git a/models/vertex_ai/manifest.yaml b/models/vertex_ai/manifest.yaml
+index b397a28..7ca9b6b 100644
+--- a/models/vertex_ai/manifest.yaml
++++ b/models/vertex_ai/manifest.yaml
+@@ -32,4 +32,4 @@ resource:
+     tool:
+       enabled: true
+ type: plugin
+-version: 0.0.53
++version: 0.0.54
+diff --git a/models/vertex_ai/models/llm/llm.py b/models/vertex_ai/models/llm/llm.py
+index 733bbd0..24ffdcd 100644
+--- a/models/vertex_ai/models/llm/llm.py
++++ b/models/vertex_ai/models/llm/llm.py
+@@ -438,62 +438,92 @@ class VertexAiLargeLanguageModel(LargeLanguageModel):
+ 
+     def _convert_tools_to_genai_tool(self, tools: list[PromptMessageTool]) -> types.Tool:
+         """
+-        Convert tool messages to genai tools
++        Convert tool messages to genai tools.
+ 
+-        :param tools: tool messages
+-        :return: genai tools
++        Uses typed FunctionDeclaration/Schema objects so the SDK serializes
++        proto field names correctly across Gemini 2.x and 3.x. Sending raw
++        dicts caused Gemini 3.x to reject the request with
++        "function_declaration missing field".
+         """
+-        tool_declarations = []
+-        for tool_config in tools:
+-            properties_for_schema = {}
+-
+-            # tool_config.parameters is guaranteed to be a dict by the Pydantic model
+-            parameters_input_dict = tool_config.parameters
+-            raw_properties = parameters_input_dict.get("properties", {})
++        type_map = {
++            "STRING": types.Type.STRING,
++            "NUMBER": types.Type.NUMBER,
++            "INTEGER": types.Type.INTEGER,
++            "BOOLEAN": types.Type.BOOLEAN,
++            "ARRAY": types.Type.ARRAY,
++            "OBJECT": types.Type.OBJECT,
++            "SELECT": types.Type.STRING,
++        }
+ 
+-            if isinstance(raw_properties, dict):
+-                for key, value_schema in raw_properties.items():
+-                    if not isinstance(value_schema, dict):
+-                        # Property schema must be a dictionary
+-                        continue
++        def _build_schema(node: dict) -> types.Schema:
++            if not isinstance(node, dict):
++                return types.Schema(type=types.Type.STRING)
+ 
+-                    raw_type_str = str(value_schema.get("type", "string")).upper()
+-                    # Map "SELECT" to "STRING" for GenAI SDK compatibility
+-                    final_type_for_prop = "STRING" if raw_type_str == "SELECT" else raw_type_str
++            raw_type = str(node.get("type", "string")).upper()
++            schema_type = type_map.get(raw_type, types.Type.STRING)
++            kwargs: dict = {"type": schema_type}
+ 
+-                    prop_details = {
+-                        "type": final_type_for_prop,
+-                        "description": value_schema.get("description", ""),
+-                    }
++            description = node.get("description")
++            if description:
++                kwargs["description"] = description
+ 
+-                    enum_values = value_schema.get("enum")
+-                    # Add enum only if it's a non-empty list (OpenAPI recommendation)
+-                    if enum_values and isinstance(enum_values, list):
+-                        prop_details["enum"] = enum_values
++            enum_values = node.get("enum")
++            if enum_values and isinstance(enum_values, list):
++                kwargs["enum"] = [str(v) for v in enum_values]
+ 
+-                    properties_for_schema[key] = prop_details
++            if schema_type == types.Type.OBJECT:
++                props = node.get("properties") or {}
++                if isinstance(props, dict) and props:
++                    kwargs["properties"] = {
++                        k: _build_schema(v) for k, v in props.items() if isinstance(v, dict)
++                    }
++                required = node.get("required")
++                if required and isinstance(required, list) and all(isinstance(i, str) for i in required):
++                    kwargs["required"] = required
++
++            if schema_type == types.Type.ARRAY:
++                items = node.get("items")
++                if isinstance(items, dict):
++                    kwargs["items"] = _build_schema(items)
++                else:
++                    kwargs["items"] = types.Schema(type=types.Type.STRING)
+ 
+-            # Schema for the 'parameters' object of the function declaration
+-            parameters_schema_for_declaration = {
+-                "type": "OBJECT",
+-                "properties": properties_for_schema,
+-            }
++            return types.Schema(**kwargs)
+ 
+-            required_params = parameters_input_dict.get("required")
+-            # Add required only if it's a non-empty list of strings (OpenAPI recommendation)
+-            if required_params and isinstance(required_params, list) and all(
+-                isinstance(item, str) for item in required_params):
+-                parameters_schema_for_declaration["required"] = required_params
+-
+-            # Create function declaration dict for GenAI SDK
+-            function_declaration = {
+-                "name": tool_config.name,
+-                "description": tool_config.description or "",
+-                "parameters": parameters_schema_for_declaration
+-            }
+-            tool_declarations.append(function_declaration)
++        function_declarations = []
++        for tool_config in tools:
++            parameters_input = tool_config.parameters or {}
++            raw_properties = parameters_input.get("properties") if isinstance(parameters_input, dict) else None
++
++            if isinstance(raw_properties, dict) and raw_properties:
++                properties_schema = {
++                    k: _build_schema(v) for k, v in raw_properties.items() if isinstance(v, dict)
++                }
++                schema_kwargs: dict = {
++                    "type": types.Type.OBJECT,
++                    "properties": properties_schema,
++                }
++                required_params = parameters_input.get("required")
++                if (
++                    required_params
++                    and isinstance(required_params, list)
++                    and all(isinstance(i, str) for i in required_params)
++                ):
++                    schema_kwargs["required"] = required_params
++                parameters_schema = types.Schema(**schema_kwargs)
++            else:
++                # Gemini 3.x rejects empty OBJECT schemas; omit parameters entirely.
++                parameters_schema = None
++
++            function_declarations.append(
++                types.FunctionDeclaration(
++                    name=tool_config.name,
++                    description=tool_config.description or "",
++                    parameters=parameters_schema,
++                )
++            )
+ 
+-        return types.Tool(function_declarations=tool_declarations) if tool_declarations else None
++        return types.Tool(function_declarations=function_declarations) if function_declarations else None
+ 
+     def validate_credentials(self, model: str, credentials: dict) -> None:
+         """
